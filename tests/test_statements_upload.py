@@ -239,3 +239,47 @@ def test_batch_landing_mid_stream_is_not_overwritten(client, session, engine, mo
     assert sorted(upload.stats["received_files"]) == ["a.pdf", "b.pdf"]
     assert upload.file_count == 2
     assert r.json()["file_count"] == 2
+
+
+# What the panel shows must be what is true. PUB26H2: "712 of 1,508" was read
+# as statements (it was files, of 754 statements), and the file number itself
+# came from a broken tally rather than the disk.
+def test_upload_list_counts_files_on_disk_and_statements_by_name(client, session, storage_root):
+    names = [
+        "Ben_PUB26H2_C00001a - Headliners (YouTube Publishing).pdf",
+        "Ben_PUB26H2_C00001a_Headliners (YouTube Publishing).xlsx",
+        "Ben_PUB26H2_C00776-001 - Alejandro (Loudness Music) (YouTube Publishing).pdf",
+        "Ben_PUB26H2_C00776-001_Alejandro (Loudness Music) (YouTube Publishing).xlsx",
+        "notes about this drop.pdf",
+    ]
+    upload_id = _open_upload(client, names=names)
+    # Two files arrive on disk; the recorded tally is deliberately wrong.
+    incoming = storage_root / "incoming" / str(upload_id)
+    incoming.mkdir(parents=True, exist_ok=True)
+    (incoming / names[0]).write_bytes(b"x" * 10)
+    (incoming / names[1]).write_bytes(b"x" * 10)
+    upload = session.get(StatementUpload, upload_id)
+    upload.file_count = 1
+    session.commit()
+
+    row = next(u for u in client.get("/admin/statements/uploads").json()["items"] if u["upload_id"] == upload_id)
+    assert row["file_count"] == 2                      # disk, not the tally
+    assert row["counts"] == {
+        "files_expected": 5,
+        "files_received": 2,
+        "statements_expected": 2,                     # C00001a + C00776-001
+        "unreadable_names": 1,                        # warned before it's too late
+    }
+    detail = client.get(f"/admin/statements/uploads/{upload_id}").json()
+    assert detail["file_count"] == 2 and detail["counts"]["statements_expected"] == 2
+
+
+def test_cancel_records_who_and_the_true_count(client, session, storage_root, admin_user):
+    upload_id = _open_upload(client, names=("a.pdf", "b.pdf", "c.pdf"))
+    client.post(f"/admin/statements/uploads/{upload_id}/files", files=[("files", ("a.pdf", b"x" * 10))])
+    client.post(f"/admin/statements/uploads/{upload_id}/files", files=[("files", ("b.pdf", b"x" * 10))])
+    assert client.post(f"/admin/statements/uploads/{upload_id}/cancel").json()["file_count"] == 2
+
+    row = next(u for u in client.get("/admin/statements/uploads").json()["items"] if u["upload_id"] == upload_id)
+    assert row["error"] == f"Upload cancelled by {admin_user.email} after 2 of 3 files had arrived"
+    assert "can't be continued" in row["error_what_to_do"]

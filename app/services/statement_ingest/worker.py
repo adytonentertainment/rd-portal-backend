@@ -321,6 +321,40 @@ def _child_session(db_url: str):
     return _CHILD_SESSION()
 
 
+def _retry_crashed_alone(crashed, paths, db_url: str, upload_id: int, session: Session) -> None:
+    """Give every statement caught in a pool crash a run of its own.
+
+    Each retry gets a fresh one-process pool, so nothing else competes for
+    memory and a crash can only be this statement's own. Only a statement that
+    crashes ALONE is marked failed, with a reason that says so — the admin can
+    then trust that a failure points at the file, not at its neighbours.
+    """
+    if not crashed:
+        return
+    logger.warning(
+        f"Upload {upload_id}: {len(crashed)} statement(s) caught in a parser crash; "
+        f"retrying each on its own"
+    )
+    for i, sid in enumerate(crashed, 1):
+        try:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=1) as solo:
+                _sid, _count, err = solo.submit(_parse_and_persist, sid, paths[sid], db_url).result()
+            if err:
+                logger.warning(f"Statement {sid} failed on retry: {err[:200]}")
+        except Exception as exc:
+            st = session.get(Statement, sid)
+            if st is not None:
+                session.refresh(st)
+                if st.parse_status == ParseStatus.PENDING:
+                    st.parse_status = ParseStatus.FAILED
+                    st.parse_error = f"worker crashed on this file alone: {exc}"[:1000]
+                    session.commit()
+        if i % 25 == 0:
+            upload = session.get(StatementUpload, upload_id)
+            upload.claimed_at = datetime.now()  # heartbeat the lease
+            session.commit()
+
+
 def _parse_and_persist(statement_id: int, paths, db_url: str):
     """Runs IN a worker process: parse both halves, COPY the lines, write the
     summary fields, commit. Returns (statement_id, line_count, error|None)."""
@@ -490,6 +524,7 @@ def _run_parse_stage(upload_id: int, session: Session) -> None:
         }
         db_url = session.get_bind().engine.url.render_as_string(hide_password=False)
         done = 0
+        crashed: List[int] = []
         try:
             with concurrent.futures.ProcessPoolExecutor(max_workers=_PARSE_WORKERS) as ex:
                 futs = {
@@ -502,13 +537,13 @@ def _run_parse_stage(upload_id: int, session: Session) -> None:
                         _sid, _count, err = fut.result()
                         if err:
                             logger.warning(f"Statement {sid} failed in worker: {err[:200]}")
-                    except Exception as exc:
-                        # The child process died outright — record it here.
-                        st = session.get(Statement, sid)
-                        if st is not None and st.parse_status == ParseStatus.PENDING:
-                            st.parse_status = ParseStatus.FAILED
-                            st.parse_error = f"worker crashed: {exc}"[:1000]
-                            session.commit()
+                    except Exception:
+                        # A child process died outright (usually the OS killing
+                        # it for memory). One death breaks the whole pool and
+                        # every statement still queued fails with it, so this
+                        # says nothing yet about THIS statement — PUB26H2 lost
+                        # 132 innocent statements that way. Retry each alone.
+                        crashed.append(sid)
                     done += 1
                     if done % 50 == 0:
                         # Children own the rows; the parent just refreshes the
@@ -518,6 +553,7 @@ def _run_parse_stage(upload_id: int, session: Session) -> None:
                         _refresh_parse_counters(upload, session)
                         upload.claimed_at = datetime.now()
                         session.commit()
+            _retry_crashed_alone(crashed, paths, db_url, upload_id, session)
         except Exception:
             logger.exception("Child-persist pool failed; remaining statements go serial")
             session.expire_all()

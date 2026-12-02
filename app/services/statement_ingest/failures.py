@@ -23,6 +23,7 @@ from typing import Dict, List, Optional, Tuple
 
 from sqlalchemy.orm import Session
 
+from app.services.statement_ingest.upload_counts import describe_upload_error, upload_counts
 from app.models.statements import (
     BeneficiaryAccount,
     ParseStatus,
@@ -81,11 +82,21 @@ _PARSE_ERROR_PATTERNS: List[Tuple[str, str, str]] = [
         "safe to re-run — nothing partial was kept. Needs an engineer if it "
         "repeats.",
     ),
+    # Specific before generic: "alone" is the retry verdict (worker.py), the
+    # bare form is the old record written before statements were retried.
+    (
+        r"^worker crashed on this file alone:",
+        "The parser crashed on this statement by itself",
+        "It was retried on its own and crashed again, so the problem is this "
+        "file — it is unusually large or malformed. Send it to support; "
+        "uploading it again won't help.",
+    ),
     (
         r"^worker crashed:",
-        "The parser process died on this statement",
-        "Often an unusually large file running the worker out of memory. "
-        "Re-run the ingest; if it fails again it needs an engineer.",
+        "The parser stopped before this statement finished",
+        "When one file uses up the server's memory, every statement waiting "
+        "in line behind it is stopped too — this is usually not a problem "
+        "with this file. Upload it again.",
     ),
     (
         r"MemoryError|Cannot allocate memory",
@@ -120,7 +131,7 @@ def explain_parse_error(raw: Optional[str]) -> Dict[str, Optional[str]]:
             return {"reason": reason, "hint": hint, "raw": raw}
     return {
         "reason": raw.strip().splitlines()[0][:200],
-        "hint": "Unrecognised parser error — forward this to engineering.",
+        "hint": "An error the system doesn't recognise yet — send this row to support.",
         "raw": raw,
     }
 
@@ -130,10 +141,11 @@ def explain_parse_error(raw: Optional[str]) -> Dict[str, Optional[str]]:
 _SORT_REASONS: Dict[str, Tuple[str, str, str]] = {
     "unparseable": (
         "blocker",
-        "Filename doesn't match the naming convention",
-        "The sorter couldn't read a period and account code out of this "
-        "filename, so it was skipped entirely. Rename it to the "
-        "ACCOUNT_PERIOD form and re-upload.",
+        "File name not recognised — this file was not ingested",
+        "The system couldn't read a period and account code from this name "
+        "(expected: Ben_<period>_<account> - <name>.pdf / .xlsx), so the file "
+        "was set aside rather than risk filing it under the wrong account. "
+        "Send the file name to support.",
     ),
     "unpaired": (
         "warning",
@@ -182,8 +194,24 @@ def collect_failures(db: Session, upload: StatementUpload) -> Dict:
     rows: List[Dict] = []
     stats = upload.stats or {}
 
-    # 1. Whole-upload failure (transfer abandoned, a stage raised).
-    if stats.get("error"):
+    # 1. Whole-upload failure (transfer cancelled/abandoned, a stage raised).
+    #    A cancelled or abandoned transfer is not a parser error and must never
+    #    read as "forward this to engineering": describe it from live counts.
+    transfer = describe_upload_error(upload, upload_counts(upload))
+    if transfer:
+        rows.append({
+            "severity": "blocker",
+            "stage": "transfer",
+            "file": None,
+            "account_code": None,
+            "writer_name": None,
+            "period_code": None,
+            "statement_id": None,
+            "reason": transfer["reason"],
+            "hint": transfer["what_to_do"],
+            "raw": str(stats.get("error")),
+        })
+    elif stats.get("error"):
         raw = str(stats["error"])
         stage, _, rest = raw.partition(": ")
         explained = explain_parse_error(rest or raw)

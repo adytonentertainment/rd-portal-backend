@@ -46,6 +46,7 @@ from app.schemas.statements import (
 )
 from app.services.statement_ingest.failures import collect_failures
 from app.services.statement_ingest.storage import incoming_dir
+from app.services.statement_ingest.upload_counts import describe_upload_error, upload_counts
 from app.services.statement_ingest.upload_stream import (
     UploadStreamError,
     stream_upload_to_dir,
@@ -338,25 +339,30 @@ async def cancel_statement_upload(
             "already_terminal": True,
         }
 
+    counts = upload_counts(upload)
     stats = dict(upload.stats or {})
     stats["receiving"] = False
+    # Stored for the log/CSV; screens re-describe it from live counts
+    # (describe_upload_error), so a wrong tally can't be frozen in here.
     stats["error"] = (
-        f"Upload cancelled by an admin after the transfer stopped. "
-        f"{upload.file_count} file(s) had arrived and are kept on disk."
+        f"Upload cancelled by {user.email} after {counts['files_received']} of "
+        f"{counts['files_expected'] or '?'} files had arrived. Nothing from it "
+        f"was ingested."
     )
     stats["cancelled_by"] = user.id
+    stats["cancelled_by_email"] = user.email
     stats["cancelled_at"] = datetime.now().isoformat()
     upload.stats = stats
     upload.status = UploadStatus.FAILED
     db.commit()
     logger.warning(
         f"Statement upload {upload.id} cancelled by admin {user.id}; "
-        f"{upload.file_count} file(s) retained"
+        f"{counts['files_received']} file(s) on disk"
     )
     return {
         "upload_id": upload.id,
         "status": upload.status.value,
-        "file_count": upload.file_count,
+        "file_count": counts["files_received"],
         "already_terminal": False,
     }
 
@@ -455,15 +461,22 @@ async def list_statement_uploads(
             continue
         sort = stats.get("sort") or {}
         parse = stats.get("parse") or {}
+        counts = upload_counts(u)
+        problem = describe_upload_error(u, counts)
         out.append({
             "upload_id": u.id,
             "status": u.status.value,
             "receiving": is_receiving,
-            "file_count": u.file_count,
-            "expected": stats.get("expected"),
+            # Files that actually arrived (counted on disk while the upload
+            # still holds them) — older open tabs read this field, so it must
+            # be the true number too, not the recorded tally.
+            "file_count": counts["files_received"],
+            "expected": counts["files_expected"],
+            "counts": counts,
             "uploaded_at": u.uploaded_at.isoformat() if u.uploaded_at else None,
             "last_batch_at": stats.get("last_batch_at"),
-            "error": stats.get("error"),
+            "error": problem["reason"] if problem else stats.get("error"),
+            "error_what_to_do": problem["what_to_do"] if problem else None,
             # Compact pipeline progress, enough for a status panel without
             # shipping the full stats blob (received_files can be 5,000 names).
             "progress": {
@@ -573,6 +586,8 @@ async def get_statement_upload(
     )
     if upload is None:
         raise HTTPException(status_code=404, detail="Upload not found")
+    counts = upload_counts(upload)
+    problem = describe_upload_error(upload, counts)
     return {
         "upload_id": upload.id,
         "status": upload.status.value,
@@ -580,7 +595,10 @@ async def get_statement_upload(
         # refreshed by the worker after every statement — poll this for
         # live progress
         "stage": upload.status.value,
-        "file_count": upload.file_count,
+        "file_count": counts["files_received"],
+        "counts": counts,
+        "error": problem["reason"] if problem else (upload.stats or {}).get("error"),
+        "error_what_to_do": problem["what_to_do"] if problem else None,
         "uploaded_at": upload.uploaded_at.isoformat() if upload.uploaded_at else None,
         # Top-level, not buried in stats: the UI polls these to tell a stuck
         # upload from one that is merely mid-pipeline.

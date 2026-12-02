@@ -126,7 +126,10 @@ def test_parse_failures_are_named_and_explained(session, client):
     # the admin is told which file to go and fix, by name not by stored path
     assert xlsx["file"] == "Ben_PUB25H2_C00616.xlsx"
 
-    assert by_account["JN0232"]["reason"] == "The parser process died on this statement"
+    # A bare "worker crashed" is the pre-retry record: the statement was most
+    # likely collateral of ANOTHER file's crash, and must not read as broken.
+    assert by_account["JN0232"]["reason"] == "The parser stopped before this statement finished"
+    assert "usually not a problem with this file" in by_account["JN0232"]["hint"]
 
 
 def test_sort_rejections_appear_even_with_no_statement_row(session, client):
@@ -147,7 +150,8 @@ def test_sort_rejections_appear_even_with_no_statement_row(session, client):
     }
     # A name the sorter can't read loses the file outright -> blocker.
     assert sort_items["random notes.pdf"]["severity"] == "blocker"
-    assert "naming convention" in sort_items["random notes.pdf"]["reason"]
+    assert "not recognised" in sort_items["random notes.pdf"]["reason"]
+    assert "not ingested" in sort_items["random notes.pdf"]["reason"]
     # A half-arrived or duplicate statement still ingested something -> warning.
     assert sort_items["Ben_PUB25H2_C00616.xlsx"]["severity"] == "warning"
     assert sort_items["Ben_PUB25H2_C00616 (1).pdf"]["severity"] == "warning"
@@ -206,3 +210,39 @@ def test_csv_download_carries_every_column(session, client):
 def test_unknown_upload_is_404(client):
     assert client.get("/admin/statements/uploads/9999/failures").status_code == 404
     assert client.get("/admin/statements/uploads/9999/failures.csv").status_code == 404
+
+
+def test_crash_on_retry_alone_blames_the_file(session, client):
+    from app.services.statement_ingest.failures import explain_parse_error
+    alone = explain_parse_error("worker crashed on this file alone: BrokenProcessPool")
+    assert alone["reason"] == "The parser crashed on this statement by itself"
+    assert "won't help" in alone["hint"]
+
+
+def test_cancelled_upload_reads_as_a_cancel_with_true_counts(session, client, tmp_path, monkeypatch):
+    """PUB26H2 upload 25 showed "Unrecognised parser error — forward this to
+    engineering" and "583 file(s) had arrived" with 1,076 on disk. A cancel is
+    not a parser error, and its count must come from the disk."""
+    root = tmp_path / "storage"
+    monkeypatch.setenv("STATEMENTS_STORAGE_ROOT", str(root))
+    upload = StatementUpload(file_count=1, stats={
+        "manifest": {"a.pdf": 1, "a.xlsx": 1, "b.pdf": 1, "b.xlsx": 1},
+        "expected": 4,
+        "receiving": False,
+        "cancelled_at": "2026-12-02T18:44:46",
+        "cancelled_by_email": "someone@example.com",
+        "error": "Upload cancelled by an admin after the transfer stopped. 1 file(s) had arrived and are kept on disk.",
+    })
+    session.add(upload)
+    session.commit()
+    incoming = root / "incoming" / str(upload.id)
+    incoming.mkdir(parents=True)
+    for name in ("a.pdf", "a.xlsx", "b.pdf"):
+        (incoming / name).write_bytes(b"x")
+
+    body = client.get(f"/admin/statements/uploads/{upload.id}/failures").json()
+    top = body["items"][0]
+    assert top["stage"] == "transfer"
+    assert top["reason"] == "Upload cancelled by someone@example.com after 3 of 4 files had arrived"
+    assert "Nothing from this upload was ingested" in top["hint"]
+    assert "engineering" not in (top["hint"] + top["reason"]).lower()

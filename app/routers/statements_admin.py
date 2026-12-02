@@ -286,7 +286,15 @@ async def add_statement_upload_files(
     # reported 2,639 while 5,224 files sat on disk. Locking before the stream
     # would be worse: it serializes every concurrent batch behind a
     # minutes-long body read. The critical section is just this merge.
-    upload = db.get(StatementUpload, upload_id, with_for_update=True)
+    #
+    # populate_existing is what makes the lock mean anything: `upload` from the
+    # top of this handler is still alive in the session, and without it
+    # SQLAlchemy takes the row lock but hands back that instance with the stats
+    # it read BEFORE the stream — so concurrent batches overwrote each other's
+    # received_files (PUB26H2 upload 25: 1,076 files on disk, stats said 583).
+    upload = db.get(
+        StatementUpload, upload_id, with_for_update=True, populate_existing=True
+    )
     stats = _record_files(upload, result["written"], result.get("ignored_fields"))
     stats["receiving"] = True
     upload.stats = dict(stats)

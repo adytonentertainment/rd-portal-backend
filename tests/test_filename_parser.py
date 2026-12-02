@@ -85,6 +85,41 @@ def test_new_suffix_account_code_not_truncated():
     assert parsed.display_name == "Swifty Blue NEW"
 
 
+@pytest.mark.parametrize(
+    "filename,account,display",
+    [
+        # Real PUB26H2 Loudness Music names — rejected as unparseable before.
+        ("Ben_PUB26H2_C00776-001 - Alejandro Jesus Rodriguez Pino (Loudness Music) (YouTube Publishing).pdf",
+         "C00776-001", "Alejandro Jesus Rodriguez Pino (Loudness Music)"),
+        ("Ben_PUB26H2_C00776-001_Alejandro Jesus Rodriguez Pino (Loudness Music) (YouTube Publishing).xlsx",
+         "C00776-001", "Alejandro Jesus Rodriguez Pino (Loudness Music)"),
+        ("Ben_PUB26H2_C00776-002 - Angely2k - Mikeboi (Loudness Music) (YouTube Publishing).pdf",
+         "C00776-002", "Angely2k - Mikeboi (Loudness Music)"),
+        ("Ben_PUB26H2_C00776-002_Angely2k  Mikeboi (Loudness Music) (YouTube Publishing).xlsx",
+         "C00776-002", "Angely2k  Mikeboi (Loudness Music)"),
+        ("Ben_PUB26H2_C00776-004 - Rene Humberto Lau Ibarra - Gussy Lau (Loudness Music) (YouTube Publishing).pdf",
+         "C00776-004", "Rene Humberto Lau Ibarra - Gussy Lau (Loudness Music)"),
+        # Both suffixes together, numbered first.
+        ("Ben_PUB26H2_C00776-003-New - Someone (YouTube Publishing).pdf", "C00776-003-New", "Someone"),
+    ],
+)
+def test_numbered_sub_account_code(filename, account, display):
+    parsed = parse_statement_filename(filename)
+    assert parsed is not None
+    assert parsed.account_code == account
+    assert parsed.display_name == display
+    assert parsed.period_code == "PUB26H2"
+    assert parsed.royalty_type == Catalog.YT
+
+
+def test_spaced_dash_number_is_display_not_sub_account():
+    # " - 50 Cent" is the PDF separator plus a display name starting with a
+    # number; only an UNSPACED -<digits> directly after the code is a suffix.
+    parsed = parse_statement_filename("Ben_PUB26H2_C00123 - 50 Cent (YouTube Publishing).pdf")
+    assert parsed.account_code == "C00123"
+    assert parsed.display_name == "50 Cent"
+
+
 def test_sub_account_code():
     parsed = parse_statement_filename(
         "Ben_PUB26Q2_C00139a_Bello Musical (Luna Negra) (YouTube Publishing).xlsx"

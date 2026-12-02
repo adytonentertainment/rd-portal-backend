@@ -20,13 +20,16 @@ from typing import Optional
 
 from app.models.statements import Cadence, Catalog
 
-# Account codes may carry a -New suffix (re-contracted writers, e.g.
-# C00739-New). The code itself is strictly alphanumeric — a greedy or
-# hyphen-naive regex mis-keys the -New accounts (PRD §2.3).
+# Account codes may carry a numbered sub-account suffix (C00776-001, the
+# Loudness Music writers first seen in PUB26H2) and/or a -New suffix
+# (re-contracted writers, e.g. C00739-New). The base code is strictly
+# alphanumeric and each suffix must follow it directly, with no spaces — a
+# greedy or hyphen-naive regex mis-keys these accounts, while " - " (spaced)
+# stays the PDF-form separator before the display name (PRD §2.3).
 _STEM_RE = re.compile(
     r"^Ben_"
     r"(?P<period>PUB\d{2}[HQ]\d)"
-    r"_(?P<account>[A-Za-z0-9]+(?:-New)?)"
+    r"_(?P<account>[A-Za-z0-9]+(?:-\d+)?(?:-New)?)"
     r"(?: - |_)"
     r"(?P<display>.+?)"
     r"(?:\s*\((?P<rtype>Mechanical Royalties|YouTube Publishing|Performance Royalties)\))?"

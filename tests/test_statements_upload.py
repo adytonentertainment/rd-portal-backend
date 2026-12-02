@@ -203,3 +203,39 @@ def test_cancel_is_idempotent(client):
 
 def test_cancel_unknown_upload_is_404(client):
     assert client.post("/admin/statements/uploads/999999/cancel").status_code == 404
+
+
+# Batches stream concurrently (four browser lanes). PUB26H2 upload 25 had 1,076
+# files on disk while stats/file_count said 583: the handler loaded the row,
+# streamed for a while, then re-fetched "with the lock" — but SQLAlchemy returned
+# the instance still held from before the stream, stats and all, so a batch that
+# committed in the meantime was overwritten.
+def test_batch_landing_mid_stream_is_not_overwritten(client, session, engine, monkeypatch):
+    from sqlalchemy.orm import sessionmaker
+    from app.routers import statements_admin as sa_router
+
+    upload_id = _open_upload(client, names=("a.pdf", "b.pdf"))
+    real_stream = sa_router.stream_upload_to_dir
+
+    async def stream_while_another_batch_lands(request, dest_dir, **kw):
+        result = await real_stream(request, dest_dir, **kw)
+        # A concurrent request (its own session) records b.pdf while this one
+        # is still "streaming" a.pdf.
+        other = sessionmaker(bind=engine)()
+        try:
+            row = other.get(StatementUpload, upload_id)
+            sa_router._record_files(row, ["b.pdf"], None)
+            other.commit()
+        finally:
+            other.close()
+        return result
+
+    monkeypatch.setattr(sa_router, "stream_upload_to_dir", stream_while_another_batch_lands)
+    r = client.post(f"/admin/statements/uploads/{upload_id}/files", files=[("files", ("a.pdf", b"x" * 10))])
+    assert r.status_code == 202, r.text
+
+    session.expire_all()
+    upload = session.get(StatementUpload, upload_id)
+    assert sorted(upload.stats["received_files"]) == ["a.pdf", "b.pdf"]
+    assert upload.file_count == 2
+    assert r.json()["file_count"] == 2

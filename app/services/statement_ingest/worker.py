@@ -322,37 +322,95 @@ def _child_session(db_url: str):
 
 
 def _retry_crashed_alone(crashed, paths, db_url: str, upload_id: int, session: Session) -> None:
-    """Give every statement caught in a pool crash a run of its own.
+    """Re-run the statements caught in a pool crash, and blame only the culprit.
 
-    Each retry gets a fresh one-process pool, so nothing else competes for
-    memory and a crash can only be this statement's own. Only a statement that
-    crashes ALONE is marked failed, with a reason that says so — the admin can
-    then trust that a failure points at the file, not at its neighbours.
+    They run through a ONE-process pool, strictly in order. A statement is
+    blamed only when it breaks as the FIRST call of a fresh process — nothing
+    else ran in that process, so the crash can only be its own — and only then
+    is it marked failed, with a reason that says so. When a later call breaks,
+    whatever broke is simply re-queued (in order) into a fresh process, so a
+    suspect gets its own clean first-call run before any verdict. Each round
+    either finishes its first call or convicts it, so this always ends, and it
+    costs about two process starts per real crash rather than one per
+    statement (a process per statement took ~45s each and stalled a 758-
+    statement drop at "15%").
+
+    A statement whose reply was lost when the process died has already
+    committed itself as PARSED from the child; re-reading the row, not the
+    broken future, is what decides it.
     """
     if not crashed:
         return
     logger.warning(
         f"Upload {upload_id}: {len(crashed)} statement(s) caught in a parser crash; "
-        f"retrying each on its own"
+        f"re-running them one at a time"
     )
-    for i, sid in enumerate(crashed, 1):
-        try:
-            with concurrent.futures.ProcessPoolExecutor(max_workers=1) as solo:
-                _sid, _count, err = solo.submit(_parse_and_persist, sid, paths[sid], db_url).result()
-            if err:
-                logger.warning(f"Statement {sid} failed on retry: {err[:200]}")
-        except Exception as exc:
+    queue = list(crashed)
+    finished = 0
+    strikes: Dict[int, int] = {}
+    while queue:
+        if _shutting_down():
+            # A server stopping (deploy/restart) kills child processes too.
+            # Leave the rest PENDING; whoever claims the upload next finishes it.
+            logger.warning(f"Upload {upload_id}: shutting down; {len(queue)} statement(s) left for the next worker")
+            return
+        broken = []  # (position in this process, sid, exc)
+        with concurrent.futures.ProcessPoolExecutor(max_workers=1) as solo:
+            futs = [(sid, solo.submit(_parse_and_persist, sid, paths[sid], db_url)) for sid in queue]
+            for pos, (sid, fut) in enumerate(futs):  # submission order == execution order
+                try:
+                    _sid, _count, err = fut.result()
+                    if err:
+                        logger.warning(f"Statement {sid} failed on retry: {err[:200]}")
+                    finished += 1
+                except Exception as exc:
+                    broken.append((pos, sid, exc))
+                if finished and finished % 25 == 0:
+                    _retry_heartbeat(upload_id, session)
+        requeue = []
+        for pos, sid, exc in broken:
             st = session.get(Statement, sid)
-            if st is not None:
-                session.refresh(st)
-                if st.parse_status == ParseStatus.PENDING:
+            if st is None:
+                continue
+            session.refresh(st)
+            if st.parse_status != ParseStatus.PENDING:
+                finished += 1  # completed in the child; only its reply was lost
+            elif pos == 0:
+                # Crashed as the first call of a fresh process. Convict only on
+                # the SECOND such crash, and never while the server is stopping
+                # — a shutdown kills children once; a bad file crashes every
+                # time. (Without this, a restart mid-retry blamed a good file.)
+                strikes[sid] = strikes.get(sid, 0) + 1
+                if strikes[sid] >= 2 and not _shutting_down(grace=3.0):
                     st.parse_status = ParseStatus.FAILED
                     st.parse_error = f"worker crashed on this file alone: {exc}"[:1000]
                     session.commit()
-        if i % 25 == 0:
-            upload = session.get(StatementUpload, upload_id)
-            upload.claimed_at = datetime.now()  # heartbeat the lease
-            session.commit()
+                    logger.warning(f"Statement {sid} crashed the parser on its own twice; marked failed")
+                else:
+                    requeue.append(sid)
+            else:
+                requeue.append(sid)
+        queue = requeue
+    _retry_heartbeat(upload_id, session)
+
+
+def _shutting_down(grace: float = 0.0) -> bool:
+    """True once the in-process runner has been told to stop. With `grace`,
+    wait that long for a stop that is already under way to become visible."""
+    from app.services.statement_ingest import runner  # lazy: runner imports this module
+
+    if grace:
+        return runner._stop.wait(grace)
+    return runner._stop.is_set()
+
+
+def _retry_heartbeat(upload_id: int, session: Session) -> None:
+    """Keep the lease and the visible counters moving during a long retry."""
+    session.expire_all()
+    upload = session.get(StatementUpload, upload_id)
+    _refresh_parse_counters(upload, session)
+    upload.claimed_at = datetime.now()
+    session.commit()
 
 
 def _parse_and_persist(statement_id: int, paths, db_url: str):

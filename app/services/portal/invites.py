@@ -169,7 +169,11 @@ def create_invite(
             .first()
         )
         if already is not None:
-            raise ValueError("email already has access to this writer")
+            raise ValueError(
+                "This email already has a portal login for this client, so it "
+                "doesn't need a new invite. Ask them to sign in with this email "
+                "address, or to use \"Forgot password\" on the sign-in page."
+            )
 
     for prior in (
         db.query(PortalInvite)
@@ -203,6 +207,38 @@ def get_active_invite(db: Session, raw_token: str) -> Optional[PortalInvite]:
     if inv is None or not inv.is_active(datetime.now()):
         return None
     return inv
+
+
+def inactive_reason(db: Session, raw_token: str) -> Optional[str]:
+    """Why a real but unusable invite cannot be used: 'used' when the client's
+    portal is already set up (this link was accepted, or a newer one for the
+    same client and address was), else 'expired' or 'revoked'. None when the
+    token was never issued. Says nothing beyond what the link holder can
+    already do with it."""
+    inv = (
+        db.query(PortalInvite)
+        .filter(PortalInvite.token_hash == _hash(raw_token))
+        .first()
+    )
+    if inv is None:
+        return None
+    if inv.accepted_at is not None:
+        return "used"
+    contact = db.query(Contact).filter(Contact.email == inv.email).first()
+    if contact is not None and (
+        db.query(WriterContact)
+        .filter(
+            WriterContact.writer_id == inv.writer_id,
+            WriterContact.contact_id == contact.id,
+            WriterContact.user_id.isnot(None),
+        )
+        .first()
+        is not None
+    ):
+        return "used"
+    if inv.revoked_at is not None:
+        return "revoked"
+    return "expired"
 
 
 def revoke_invite(db: Session, invite_id: int) -> None:

@@ -1032,7 +1032,14 @@ async def preview_invite(token: str, db: Session = Depends(get_session)):
     """Show what an invite grants before the recipient accepts (no auth)."""
     inv = invite_svc.get_active_invite(db, token)
     if inv is None:
-        raise HTTPException(status_code=404, detail="Invite is invalid, revoked, or expired")
+        # Say WHY, so the page can send the reader somewhere useful. Most
+        # people re-opening an old invite already set up their account with it
+        # — "ask for a new link" sent them to the publisher, whose re-invite is
+        # (rightly) refused because they already have access.
+        reason = invite_svc.inactive_reason(db, token)
+        if reason is None:
+            raise HTTPException(status_code=404, detail="Invite is invalid, revoked, or expired")
+        raise HTTPException(status_code=410, detail={"reason": reason})
     writer = db.get(Writer, inv.writer_id)
     # One login per address. If this mailbox already has one, this invite ADDS a
     # client to it, so the form asks for that account's existing password rather

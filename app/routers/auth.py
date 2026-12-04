@@ -37,6 +37,7 @@ from app.schemas.user import UpdateUserRequest
 from app.settings.settings import get_settings
 from app.utils.password_stamp import password_stamp
 from app.utils.password_validator import MIN_LENGTH, get_password_requirements
+from sqlalchemy import func
 from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.security import OAuth2PasswordRequestForm
@@ -482,12 +483,17 @@ async def login_user(
         )
     account_lockout.check_lockout(form_data.username)
 
-    # Support login with username OR email
+    # Support login with username OR email. The email half ignores case and
+    # stray spaces: phones capitalise the first letter ("Juan@gmail.com") and
+    # every portal login is stored lowercase, so an exact match turned a
+    # correct address into "wrong username or password" (Dec 2026 launch).
+    typed = (form_data.username or "").strip()
     user = (
         db.query(User)
         .filter(
-            (User.username == form_data.username) | (User.email == form_data.username)
+            (User.username == typed) | (func.lower(User.email) == typed.lower())
         )
+        .order_by(User.id)
         .first()
     )
     if not user:
@@ -634,7 +640,15 @@ async def send_reset_password_email(
         logger.error(f"Rate limit check failed: {e}")
 
     try:
-        user = db.query(User).filter(User.email == request_body.email).first()
+        # Same matching as sign-in: a capitalised address must still find the
+        # login, or the reset silently never arrives while the page says it did.
+        typed = (request_body.email or "").strip().lower()
+        user = (
+            db.query(User)
+            .filter(func.lower(User.email) == typed)
+            .order_by(User.id)
+            .first()
+        ) if typed else None
         if user:
             logger.info(f"Sending reset password email to {request_body.email}")
             email_client.send_reset_password_email(user)

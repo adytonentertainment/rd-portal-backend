@@ -11,6 +11,7 @@ from app.models.statements import (
     BeneficiaryAccount,
     Catalog,
     Contact,
+    PortalInvite,
     Publisher,
     Writer,
     WriterContact,
@@ -139,15 +140,19 @@ def test_no_portal_access_is_403(session, seed):
     assert client.get("/me").status_code == 403
 
 
-def test_admin_invite_duplicate_access_conflicts(session, admin_user, seed, monkeypatch):
+def test_admin_reinvite_of_someone_with_access_recovers_their_login(session, admin_user, seed, monkeypatch):
     monkeypatch.setenv("ADMIN_EMAILS", ADMIN_EMAIL)
     client = _app(session, {"user": admin_user})
     wid = seed["writer_id"]
     t = client.post(f"/admin/writers/{wid}/invites", json={"email": "a@x.com"}).json()["token"]
     client.post("/portal/accept-invite", json={"token": t, "password": "passpasspass"})
-    # inviting an email that already has access is a 409
+    # Re-inviting an address that already has access goes through (Dec 2026:
+    # the refusal left the publisher no way to help a locked-out client); the
+    # link recovers that login rather than creating another.
     r = client.post(f"/admin/writers/{wid}/invites", json={"email": "a@x.com"})
-    assert r.status_code == 409
+    assert r.status_code == 201, r.text
+    inv = session.get(PortalInvite, r.json()["invite_id"])
+    assert inv.restores_user_id is not None
 
 
 # --- invite links must never authenticate an existing account ----------------

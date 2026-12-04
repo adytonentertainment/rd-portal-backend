@@ -327,6 +327,13 @@ class PortalInvite(Base):
     accepted_at = Column(DateTime, nullable=True)
     revoked_at = Column(DateTime, nullable=True)
 
+    # Set when an admin re-invites an address that already has a login for this
+    # client: the link then sets a new password on THAT login (it is how the
+    # client gets back in). The stamp is the login's password fingerprint when
+    # the invite was made, so the link dies as soon as the password changes.
+    restores_user_id = Column(Integer, ForeignKey("User.id"), nullable=True)
+    restores_stamp = Column(String(16), nullable=True)
+
     # Delivery of the invite email. The invite is valid whether or not the mail
     # got through, so a send failure is recorded rather than raised — the admin
     # can still copy the link. 'pending' until the background send resolves.

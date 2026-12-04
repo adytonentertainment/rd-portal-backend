@@ -1017,6 +1017,9 @@ async def admin_list_writer_invites(
         {"id": i.id, "email": i.email, "role": i.role.value,
          "active": i.is_active(now),
          "accepted": i.accepted_at is not None,
+         # A re-invite to someone who already had a login: its link sets a
+         # new password on that login.
+         "restores_login": i.restores_user_id is not None,
          "expires_at": i.expires_at.isoformat(),
          "delivery_status": i.delivery_status,
          "delivery_error": i.delivery_error,
@@ -1041,6 +1044,26 @@ async def preview_invite(token: str, db: Session = Depends(get_session)):
             raise HTTPException(status_code=404, detail="Invite is invalid, revoked, or expired")
         raise HTTPException(status_code=410, detail={"reason": reason})
     writer = db.get(Writer, inv.writer_id)
+    if inv.restores_user_id is not None:
+        # A re-invite to someone who already has a login: the form sets a new
+        # password on it. If the password already changed since it was sent,
+        # they got back in some other way and the link is spent.
+        login = invite_svc.restorable_login(db, inv)
+        if login is None:
+            raise HTTPException(status_code=410, detail={"reason": "used"})
+        return {
+            "email": inv.email,
+            "writer_name": writer.canonical_name if writer else None,
+            "needs_password": True,
+            "has_login": True,
+            "restores_login": True,
+            # Shown so they know what to sign in with next time; the link
+            # already reached their inbox, so this reveals nothing new.
+            "username": login.username,
+            "suggested_username": None,
+            "requires_sign_in": False,
+            "language": invite_language(db, inv, writer),
+        }
     # One login per address. If this mailbox already has one, this invite ADDS a
     # client to it, so the form asks for that account's existing password rather
     # than setting up a new login — and offers no username, because the account

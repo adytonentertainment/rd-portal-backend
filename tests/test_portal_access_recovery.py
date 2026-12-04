@@ -80,12 +80,84 @@ def test_an_expired_unused_link_says_expired_and_an_unknown_one_is_404(session, 
     assert client.get("/portal/invites/not-a-real-token").status_code == 404
 
 
-def test_reinviting_someone_who_has_access_explains_what_to_tell_them(session, client, writer_id):
+NEW_PASSWORD = "Back-In-Again-2!"
+
+
+def test_publisher_can_reinvite_someone_who_already_has_access(session, client, writer_id):
+    """Dec 2026 follow-up: the publisher still couldn't re-invite. Now the
+    re-invite goes through, and its link sets a new password on the client's
+    existing login: same username, no second account."""
     _claim(session, client, writer_id)
-    with pytest.raises(ValueError) as e:
-        invite_svc.create_invite(session, writer_id, "juan@gmail.com", is_admin_invite=True)
-    assert "sign in with this email" in str(e.value)
-    assert "Forgot password" in str(e.value)
+    users_before = session.query(User).count()
+    inv, raw = invite_svc.create_invite(session, writer_id, "Juan@Gmail.com", is_admin_invite=True)
+    assert inv.restores_user_id is not None
+
+    preview = client.get(f"/portal/invites/{raw}").json()
+    assert preview["restores_login"] is True and preview["username"] == "juanp"
+
+    r = client.post("/portal/accept-invite", json={"token": raw, "password": NEW_PASSWORD})
+    assert r.status_code == 200, r.text
+    assert r.json()["username"] == "juanp"
+    assert session.query(User).count() == users_before
+    assert client.post("/auth/token", data={"username": "juan@gmail.com", "password": NEW_PASSWORD}).status_code == 200
+    assert client.post("/auth/token", data={"username": "juan@gmail.com", "password": PASSWORD}).status_code == 401
+    # single use, and re-opening it says the portal is set up
+    assert client.post("/portal/accept-invite", json={"token": raw, "password": "Another-Pass-3!"}).status_code == 400
+    assert client.get(f"/portal/invites/{raw}").json()["detail"] == {"reason": "used"}
+
+
+def test_a_reinvite_link_dies_once_the_password_changes_another_way(session, client, writer_id):
+    _claim(session, client, writer_id)
+    _inv, raw = invite_svc.create_invite(session, writer_id, "juan@gmail.com", is_admin_invite=True)
+    # they remembered / used Forgot password before opening the email
+    user = session.query(User).filter(User.username == "juanp").one()
+    user.hashed_password = bcrypt_context.hash("Remembered-It-4!")
+    session.commit()
+    assert client.get(f"/portal/invites/{raw}").json()["detail"] == {"reason": "used"}
+    r = client.post("/portal/accept-invite", json={"token": raw, "password": NEW_PASSWORD})
+    assert r.status_code == 400
+    assert client.post("/auth/token", data={"username": "juanp", "password": "Remembered-It-4!"}).status_code == 200
+
+
+def test_a_reinvite_needs_a_new_password_and_a_newer_one_replaces_it(session, client, writer_id):
+    _claim(session, client, writer_id)
+    _first, first_raw = invite_svc.create_invite(session, writer_id, "juan@gmail.com", is_admin_invite=True)
+    assert client.post("/portal/accept-invite", json={"token": first_raw}).status_code == 400
+    _second, second_raw = invite_svc.create_invite(session, writer_id, "juan@gmail.com", is_admin_invite=True)
+    assert client.post("/portal/accept-invite", json={"token": first_raw, "password": NEW_PASSWORD}).status_code == 400
+    assert client.post("/portal/accept-invite", json={"token": second_raw, "password": NEW_PASSWORD}).status_code == 200
+
+
+def test_an_expired_reinvite_says_expired_not_set_up(session, client, writer_id):
+    from datetime import datetime, timedelta
+
+    _claim(session, client, writer_id)
+    inv, raw = invite_svc.create_invite(session, writer_id, "juan@gmail.com", is_admin_invite=True)
+    inv.expires_at = datetime.now() - timedelta(days=1)
+    session.commit()
+    assert client.get(f"/portal/invites/{raw}").json()["detail"] == {"reason": "expired"}
+
+
+def test_a_client_sharing_their_portal_cannot_reset_someone_elses_login(session, client, writer_id):
+    _claim(session, client, writer_id)
+    with pytest.raises(ValueError):
+        invite_svc.create_invite(session, writer_id, "juan@gmail.com", is_admin_invite=False)
+
+
+def test_a_reinvite_keeps_every_client_the_login_holds(session, client, writer_id):
+    pub = session.query(Publisher).first()
+    w2 = Writer(publisher_id=pub.id, canonical_name="Juan Perez 2")
+    session.add(w2)
+    session.flush()
+    session.add(BeneficiaryAccount(writer_id=w2.id, account_code="C00901", catalog=Catalog.YT))
+    session.commit()
+    _claim(session, client, writer_id)
+    _i2, raw2 = invite_svc.create_invite(session, w2.id, "juan@gmail.com", is_admin_invite=True)
+    assert client.post("/portal/accept-invite", json={"token": raw2, "password": PASSWORD}).status_code == 200
+    _r, raw = invite_svc.create_invite(session, writer_id, "juan@gmail.com", is_admin_invite=True)
+    r = client.post("/portal/accept-invite", json={"token": raw, "password": NEW_PASSWORD})
+    assert r.status_code == 200
+    assert {w["id"] for w in r.json()["writers"]} == {writer_id, w2.id}
 
 
 @pytest.mark.parametrize("typed", ["juan@gmail.com", "Juan@gmail.com", " JUAN@GMAIL.COM "])

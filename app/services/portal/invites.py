@@ -18,6 +18,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models.models import User
+from app.utils.password_stamp import password_stamp
 from app.models.statements import (
     Contact,
     ContactRole,
@@ -152,11 +153,11 @@ def create_invite(
             "It has no portal and cannot be invited to."
         )
 
-    # Reject only when THIS client's portal has already been claimed by this
-    # address — then the invite is a no-op. Read off the link, not the contact:
-    # `Contact.user_id` names whichever client this address claimed first, so
-    # judging by it refused to invite a manager to their second client just
-    # because they had claimed their first.
+    # Has THIS client's portal already been claimed by this address? Read off
+    # the link, not the contact: `Contact.user_id` names whichever client this
+    # address claimed first, so judging by it refused to invite a manager to
+    # their second client just because they had claimed their first.
+    restores: Optional[User] = None
     existing_contact = db.query(Contact).filter(Contact.email == email).first()
     if existing_contact is not None:
         already = (
@@ -169,11 +170,23 @@ def create_invite(
             .first()
         )
         if already is not None:
-            raise ValueError(
-                "This email already has a portal login for this client, so it "
-                "doesn't need a new invite. Ask them to sign in with this email "
-                "address, or to use \"Forgot password\" on the sign-in page."
-            )
+            # The publisher re-inviting a client who already has a login is how
+            # they help someone who can't get back in (launch, Dec 2026: the
+            # refusal left the publisher no way to help). The link goes only to
+            # the login's own address, so letting it set a new password is the
+            # same trust as "Forgot password". A client sharing their portal
+            # does not get this: that path must never reach somebody else's
+            # login.
+            if not is_admin_invite:
+                raise ValueError("This email already has access to this client.")
+            restores = user_by_email(db, email)
+            if restores is None or restores.id != already.user_id:
+                # The claim and the address disagree; never guess which login
+                # a password link should open.
+                raise ValueError(
+                    "This client's portal login doesn't match this email. "
+                    "Contact support before re-inviting."
+                )
 
     for prior in (
         db.query(PortalInvite)
@@ -192,6 +205,8 @@ def create_invite(
         invited_by_user_id=invited_by_user_id,
         is_admin_invite=is_admin_invite,
         expires_at=now + timedelta(days=INVITE_TTL_DAYS),
+        restores_user_id=restores.id if restores else None,
+        restores_stamp=password_stamp(restores.hashed_password) if restores else None,
     )
     db.add(invite)
     db.commit()
@@ -224,6 +239,10 @@ def inactive_reason(db: Session, raw_token: str) -> Optional[str]:
         return None
     if inv.accepted_at is not None:
         return "used"
+    if inv.restores_user_id is not None:
+        # A re-invite exists precisely because the portal is set up, so "your
+        # portal is set up, sign in" would send them back where they were stuck.
+        return "revoked" if inv.revoked_at is not None else "expired"
     contact = db.query(Contact).filter(Contact.email == inv.email).first()
     if contact is not None and (
         db.query(WriterContact)
@@ -239,6 +258,52 @@ def inactive_reason(db: Session, raw_token: str) -> Optional[str]:
     if inv.revoked_at is not None:
         return "revoked"
     return "expired"
+
+
+def restorable_login(db: Session, inv: PortalInvite) -> Optional[User]:
+    """The login a re-invite recovers, or None when the link must no longer
+    open it: the password changed since it was sent (by a reset, a sign-in
+    change, or another re-invite link), the address now belongs to a different
+    login, or the login no longer holds this client."""
+    if inv.restores_user_id is None:
+        return None
+    user = db.get(User, inv.restores_user_id)
+    if user is None or password_stamp(user.hashed_password) != inv.restores_stamp:
+        return None
+    owner = user_by_email(db, inv.email)
+    if owner is None or owner.id != user.id:
+        return None
+    contact = db.query(Contact).filter(Contact.email == inv.email).first()
+    if contact is None:
+        return None
+    holds = (
+        db.query(WriterContact)
+        .filter(
+            WriterContact.writer_id == inv.writer_id,
+            WriterContact.contact_id == contact.id,
+            WriterContact.user_id == user.id,
+        )
+        .first()
+    )
+    return user if holds is not None else None
+
+
+def _restore_login(db: Session, inv: PortalInvite, password: Optional[str], bcrypt_context):
+    """Redeem a re-invite: set a new password on the existing login. Nothing
+    else changes: the username stays, and so does every client the login
+    holds. Changing the password also signs out its other sessions, since
+    session tokens carry the password stamp."""
+    user = restorable_login(db, inv)
+    if user is None:
+        raise ValueError("invalid or expired invite")
+    if not password:
+        raise ValueError("password required to set a new password")
+    contact = db.query(Contact).filter(Contact.email == inv.email).first()
+    user.hashed_password = bcrypt_context.hash(password)
+    user.activated = True
+    inv.accepted_at = datetime.now()
+    db.commit()
+    return contact, user, inv
 
 
 def revoke_invite(db: Session, invite_id: int) -> None:
@@ -305,6 +370,9 @@ def accept_invite(
     inv = get_active_invite(db, raw_token)
     if inv is None:
         raise ValueError("invalid or expired invite")
+
+    if inv.restores_user_id is not None:
+        return _restore_login(db, inv, password, bcrypt_context)
 
     email = inv.email
     contact = db.query(Contact).filter(Contact.email == email).first()

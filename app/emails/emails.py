@@ -298,6 +298,53 @@ class EMail:
                             )
             self.send_email(user.email, user.username, title, html)
 
+    def _render_and_send(self, user: User, title: str, message: str, button: str, button_url: str):
+        with open(self.template_path) as f:
+            template = self.jinja.from_string(f.read())
+        html = template.render(
+            **self._brand(),
+            title=title,
+            message=message,
+            button=button,
+            button_url=button_url,
+            base_url=settings.base_url_frontend,
+        )
+        self.send_email(user.email, user.username, title, html)
+
+    def admin_invite_url(self, user: User) -> str:
+        """Set-password link for a newly added admin.
+
+        Same signed token as a password reset (single use: it carries the
+        password stamp), marked as an admin invite so /auth/reset-password
+        accepts it for ADMIN_INVITE_MAX_AGE instead of one hour.
+        """
+        token = self.serializer.dumps(
+            {"e": user.email, "p": password_stamp(user.hashed_password), "k": "admin_invite"},
+            salt="auth",
+        )
+        return urljoin(settings.base_url_frontend, f"/resetPassword?token={token}&welcome=1")
+
+    def send_admin_invite_email(self, user: User, inviter: User):
+        who = _esc(inviter.username or inviter.email)
+        message = (
+            f"{who} added you as an administrator of the royalty portal.<br><br>"
+            "Click the button below to choose your password. "
+            "This link expires in 7 days and works only once.<br><br>"
+            f"After that, sign in with this email address ({_esc(user.email)})."
+        )
+        self._render_and_send(user, "You have been added as an admin", message,
+                              "Choose your password", self.admin_invite_url(user))
+
+    def send_admin_granted_email(self, user: User, inviter: User):
+        who = _esc(inviter.username or inviter.email)
+        message = (
+            f"Dear {_esc(user.username)},<br><br>"
+            f"{who} gave your account administrator access to the royalty portal. "
+            "Sign in with your existing email and password to open the admin dashboard."
+        )
+        self._render_and_send(user, "You now have admin access", message, "Sign in",
+                              urljoin(settings.base_url_frontend, "/login"))
+
     # Month names for the expiry date. strftime("%B") follows the server's C
     # locale, which is English on every host we deploy to, so a Spanish email
     # would read "expires on August 31" — the one line that has to be

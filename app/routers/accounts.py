@@ -8,15 +8,21 @@ Registration is role-aware:
                      admin can log in but is refused by every admin route until
                      an existing admin approves them.
 
+Admins can also add admins directly (POST /admin/accounts/admins): a new email
+gets an approved admin account and a 7-day set-password link; an existing
+account is granted admin access. No signup code is involved.
+
 This is separate from the legacy `/auth/user` signup (ACRCloud/Stripe/beta) —
 Verax accounts don't need that machinery.
 """
 
 import os
+import secrets
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, EmailStr, field_validator
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from starlette import status
 
@@ -24,9 +30,11 @@ from app.database.session import get_session
 from app.settings.settings import get_settings
 from app.logger.logger import get_logger
 from app.middleware.rate_limit import check_rate_limit, signup_rate_limiter
+from app.emails.emails import get_email_client
 from app.models.models import User
 from app.routers.auth import bcrypt_context, get_user, mint_session_token, set_session_cookie
 from app.routers.statements_admin import require_admin
+from app.services.portal.invites import _unique_username
 from app.utils.password_validator import validate_password
 from app.utils.roles import is_bootstrap_admin_email, is_effective_admin
 
@@ -171,6 +179,80 @@ async def list_admins(
     if pending is True:
         rows = [r for r in rows if not r["effective"]]
     return {"admins": rows}
+
+
+class AddAdminRequest(BaseModel):
+    email: EmailStr
+
+
+def _send_admin_mail(send, user: User, inviter: User) -> dict:
+    """Send one admin email; report what happened instead of raising.
+
+    The account change is already committed, so a mail failure must not turn
+    into a 500 — the admin needs to know the person was added but not told.
+    """
+    mailer = get_email_client()
+    if mailer._blocked_by_allowlist(user.email):
+        return {"email_sent": False, "email_error": "Email to this address is held by EMAIL_ALLOWLIST."}
+    try:
+        send(mailer)(user, inviter)
+        return {"email_sent": True, "email_error": None}
+    except Exception as exc:  # noqa: BLE001 — delivery problem, reported to the caller
+        logger.error(f"admin email to {user.email} failed: {exc}")
+        return {"email_sent": False, "email_error": "The email could not be sent."}
+
+
+@admin_accounts_router.post("/admins", status_code=status.HTTP_201_CREATED)
+async def add_admin(
+    body: AddAdminRequest,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_session),
+):
+    """Make someone an admin, without the signup code.
+
+    - No account with that email: create an approved admin account and email
+      a set-password link (single use, 7 days).
+    - An existing account (writer, or a pending admin): grant admin access and
+      tell them by email; their password is unchanged.
+    """
+    email = body.email.strip().lower()
+    target = (
+        db.query(User).filter(func.lower(User.email) == email).order_by(User.id).first()
+    )
+    if target is not None and is_effective_admin(target):
+        raise HTTPException(status_code=409, detail=f"{target.email} is already an admin.")
+
+    if target is None:
+        target = User(
+            email=email,
+            username=_unique_username(db, email),
+            # Nobody knows this password; the invite link replaces it.
+            hashed_password=bcrypt_context.hash(secrets.token_urlsafe(32)),
+            role="admin",
+            admin_approved=True,
+            activated=True,
+            royalty_per_stream=0,
+        )
+        db.add(target)
+        db.commit()
+        db.refresh(target)
+        outcome = "invited"
+        delivery = _send_admin_mail(lambda m: m.send_admin_invite_email, target, admin)
+    else:
+        previous_role = target.role
+        target.role = "admin"
+        target.admin_approved = True
+        db.commit()
+        db.refresh(target)
+        outcome = "promoted" if previous_role != "admin" else "approved"
+        delivery = _send_admin_mail(lambda m: m.send_admin_granted_email, target, admin)
+
+    logger.info(f"admin {admin.id} added admin {target.id} ({target.email}): {outcome}")
+    out = {**_user_out(target), "outcome": outcome, **delivery}
+    # A new admin who never got the mail can still be handed the link directly.
+    if outcome == "invited" and not delivery["email_sent"]:
+        out["set_password_url"] = get_email_client().admin_invite_url(target)
+    return out
 
 
 @admin_accounts_router.post("/admins/{user_id}/approve")

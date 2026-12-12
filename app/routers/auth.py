@@ -1,6 +1,6 @@
 import os
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from urllib.parse import urljoin
 
@@ -59,6 +59,9 @@ ALGORITHM = settings.secret_algorithm
 # expire. An hour is long enough to open the email and short enough that a
 # forwarded or logged link does not work forever.
 PASSWORD_RESET_MAX_AGE = 60 * 60
+# A new admin's set-password link (same single-use token, marked k=admin_invite)
+# has to survive a weekend in someone's inbox.
+ADMIN_INVITE_MAX_AGE = 7 * 24 * 60 * 60
 SESSION_TTL = timedelta(days=7)
 
 
@@ -607,13 +610,19 @@ async def reset_password(
     if password_data.password_new != password_data.password_new_retyped:
         raise HTTPException(status_code=400, detail="Passwords do not match.")
     try:
-        data = auth_s.loads(password_data.token, max_age=PASSWORD_RESET_MAX_AGE)
+        data, signed_at = auth_s.loads(
+            password_data.token, max_age=ADMIN_INVITE_MAX_AGE, return_timestamp=True
+        )
     except SignatureExpired:
         raise HTTPException(status_code=400, detail="This reset link has expired.")
     except BadSignature:
         raise HTTPException(status_code=400, detail="This reset link is not valid.")
     # Older links were the bare email and never expired. They are rejected.
     if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="This reset link has expired.")
+    # Only admin invites get the long window; an ordinary reset still lasts an hour.
+    max_age = ADMIN_INVITE_MAX_AGE if data.get("k") == "admin_invite" else PASSWORD_RESET_MAX_AGE
+    if (datetime.now(timezone.utc) - signed_at).total_seconds() > max_age:
         raise HTTPException(status_code=400, detail="This reset link has expired.")
     user_email = data.get("e")
     user = db.query(User).filter(User.email == user_email).first()

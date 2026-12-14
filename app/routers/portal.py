@@ -899,14 +899,24 @@ async def admin_bulk_invite(
     who to write to for each, and hands the whole batch to one paced background
     send.
 
-    ONE ADDRESS PER CLIENT — their primary contact, or the first one on file if
-    no contact is marked primary. Managers and attorneys can be added afterwards
-    per client; nobody wants a bulk action that quietly mails three people about
-    one catalog.
+    EVERY CONTACT ON THE CLIENT gets their own invite: the client, and each
+    manager, attorney or other address on file. The first version mailed only
+    the primary contact, and the publisher asked (Dec 2026) for everyone, since
+    a client's team needs its own way in. Each address is judged on its own:
 
-    Everything it declines to do comes back in `skipped` with a reason, because
-    "412 invited" is a useless answer when 90 of them had no email on file. The
-    reasons are the work list: fill in those addresses, run it again.
+    - it already has access to this client  -> not mailed ("already has access").
+      Re-inviting it would send a set-a-new-password link, which belongs in the
+      per-client dialog where an admin chooses to do it.
+    - it has a live invite                  -> not mailed unless resend_pending.
+    - otherwise                             -> invited.
+
+    So re-running a batch after the primaries were invited reaches just the
+    contacts who never heard from us.
+
+    Everything it declines to do comes back in `skipped` with a reason (and the
+    address, when the reason is about one contact), because "412 invited" is a
+    useless answer when 90 of them had no email on file. The reasons are the
+    work list: fill in those addresses, run it again.
 
     The response deliberately carries NO invite tokens. The single-invite
     endpoint returns one so an admin can copy that link by hand; a bulk response
@@ -925,12 +935,15 @@ async def admin_bulk_invite(
     now = datetime.now()
     queued, skipped, pairs = [], [], []
 
-    def skip(writer, writer_id, reason):
-        skipped.append({
+    def skip(writer, writer_id, reason, email=None):
+        entry = {
             "writer_id": writer_id,
             "name": writer.canonical_name if writer else None,
             "reason": reason,
-        })
+        }
+        if email:
+            entry["email"] = email
+        skipped.append(entry)
 
     for writer_id in ids:
         writer = db.get(Writer, writer_id)
@@ -941,68 +954,60 @@ async def admin_bulk_invite(
         if writer.is_house_account:
             skip(writer, writer_id, "house account")
             continue
+        if writer.publisher_owned:
+            skip(writer, writer_id, "publisher catalog")
+            continue
         if writer.status == WriterStatus.OFFBOARDED:
             skip(writer, writer_id, "offboarded")
             continue
 
-        links = (
-            db.query(WriterContact, Contact)
-            .join(Contact, WriterContact.contact_id == Contact.id)
-            .filter(WriterContact.writer_id == writer_id)
-            .all()
-        )
-        if not links:
+        contacts = invite_svc.contact_invite_states(db, writer_id, now)
+        if not contacts:
             skip(writer, writer_id, "no email on file")
             continue
 
-        # Somebody has claimed THIS client's portal. Asked of the link, because
-        # a manager who claimed another client still needs inviting to this one.
-        if any(link.user_id is not None for link, _ in links):
-            skip(writer, writer_id, "portal already active")
-            continue
+        # The primary first, so their mail leads the batch for this client.
+        contacts.sort(key=lambda c: c["role"] != ContactRole.PRIMARY)
+        for c in contacts:
+            if c["state"] == "active":
+                skip(writer, writer_id, "already has access", c["email"])
+                continue
+            if c["state"] == "pending" and not body.resend_pending:
+                skip(writer, writer_id, "invite already pending", c["email"])
+                continue
+            try:
+                invite, raw = invite_svc.create_invite(
+                    db, writer_id, c["email"], c["role"],
+                    invited_by_user_id=user.id, is_admin_invite=True,
+                )
+            except ValueError as e:
+                # One address's problem must not sink the batch.
+                skip(writer, writer_id, str(e), c["email"])
+                continue
 
-        invites = (
-            db.query(PortalInvite).filter(PortalInvite.writer_id == writer_id).all()
-        )
-        if any(inv.accepted_at is not None for inv in invites):
-            skip(writer, writer_id, "portal already active")
-            continue
-        if not body.resend_pending and any(inv.is_active(now) for inv in invites):
-            skip(writer, writer_id, "invite already pending")
-            continue
-
-        # Their primary contact, or whoever is on file if none is marked.
-        link, contact = next(
-            ((l, c) for l, c in links if l.role == ContactRole.PRIMARY),
-            links[0],
-        )
-
-        try:
-            invite, raw = invite_svc.create_invite(
-                db, writer_id, contact.email, link.role,
-                invited_by_user_id=user.id, is_admin_invite=True,
-            )
-        except ValueError as e:
-            # One client's problem must not sink the batch.
-            skip(writer, writer_id, str(e))
-            continue
-
-        pairs.append((invite.id, raw))
-        queued.append({
-            "writer_id": writer_id,
-            "name": writer.canonical_name,
-            "email": invite.email,
-            "invite_id": invite.id,
-        })
+            pairs.append((invite.id, raw))
+            queued.append({
+                "writer_id": writer_id,
+                "name": writer.canonical_name,
+                "email": invite.email,
+                "role": c["role"].value,
+                "invite_id": invite.id,
+            })
 
     if pairs:
         background.add_task(send_invite_emails, pairs)
 
+    clients = len({q["writer_id"] for q in queued})
     logger.info(
-        f"admin {user.id} bulk-invited {len(queued)} of {len(ids)} clients "
-        f"({len(skipped)} skipped)"
+        f"admin {user.id} bulk-invited {len(queued)} contact(s) across {clients} of "
+        f"{len(ids)} clients ({len(skipped)} skipped)"
     )
-    return {"requested": len(ids), "queued": queued, "skipped": skipped}
+    return {
+        "requested": len(ids),
+        "clients_invited": clients,
+        "queued": queued,
+        "skipped": skipped,
+    }
 
 
 @writer_invites_admin_router.get("/{writer_id}/invites")

@@ -308,7 +308,19 @@ def _serialize_list_row(w: Writer, links, invites, account_count: int, coverage=
         "last_distributed_at": last_dist[0].isoformat() if last_dist and last_dist[0] else None,
         "last_distributed_period": last_dist[1] if last_dist else None,
         "portal_status": _portal_status_for(links, invites),
+        # Per ADDRESS, not per client: how many of this client's contacts
+        # already have access, hold a live invite, or were never asked. Bulk
+        # invite mails every "none" (and every "pending" on a re-send), so the
+        # roster can promise the exact number of emails before anything goes.
+        "contact_invites": _contact_invite_counts(links, invites),
     }
+
+
+def _contact_invite_counts(links, invites) -> dict:
+    counts = {"active": 0, "pending": 0, "none": 0}
+    for c in invite_svc.contact_states(links, invites):
+        counts[c["state"]] += 1
+    return counts
 
 
 # --- endpoints ---------------------------------------------------------------

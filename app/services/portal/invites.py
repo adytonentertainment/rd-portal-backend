@@ -306,6 +306,67 @@ def _restore_login(db: Session, inv: PortalInvite, password: Optional[str], bcry
     return contact, user, inv
 
 
+_STATE_RANK = {"none": 0, "pending": 1, "active": 2}
+
+
+def contact_states(links, invites, now: Optional[datetime] = None) -> List[dict]:
+    """Where each contact on ONE client stands with that client's portal.
+
+    `links` is that client's [(WriterContact, Contact)], `invites` its
+    PortalInvites. Returns one entry per address, {email, role, state}, state:
+
+    - "active":  this address can already get into this client's portal — the
+      link carries its login, or an invite to it was accepted;
+    - "pending": an unexpired, unrevoked invite to it is out;
+    - "none":    never invited, or every invite to it lapsed.
+
+    Judged per address, not per client: the primary having claimed the portal
+    says nothing about whether the client's attorney has been asked. Pure (no
+    queries) so the roster can call it for hundreds of rows it already loaded.
+    """
+    now = now or datetime.now()
+    by_email = {}
+    for inv in invites:
+        by_email.setdefault((inv.email or "").strip().lower(), []).append(inv)
+
+    out = {}
+    for link, contact in links:
+        email = (contact.email or "").strip().lower()
+        if not email:
+            continue
+        mine = by_email.get(email, [])
+        if link.user_id is not None or any(i.accepted_at is not None for i in mine):
+            state = "active"
+        elif any(i.is_active(now) for i in mine):
+            state = "pending"
+        else:
+            state = "none"
+        prev = out.get(email)
+        if prev is None:
+            out[email] = {"email": email, "role": link.role, "state": state}
+            continue
+        # The same address twice on one client: keep what it can already do,
+        # and the primary role if either link has it.
+        if _STATE_RANK[state] > _STATE_RANK[prev["state"]]:
+            prev["state"] = state
+        if link.role == ContactRole.PRIMARY:
+            prev["role"] = link.role
+    return list(out.values())
+
+
+def contact_invite_states(db: Session, writer_id: int, now: Optional[datetime] = None) -> List[dict]:
+    """contact_states for one client, loading its links and invites."""
+    links = (
+        db.query(WriterContact, Contact)
+        .join(Contact, WriterContact.contact_id == Contact.id)
+        .filter(WriterContact.writer_id == writer_id)
+        .order_by(WriterContact.id)
+        .all()
+    )
+    invites = db.query(PortalInvite).filter(PortalInvite.writer_id == writer_id).all()
+    return contact_states(links, invites, now)
+
+
 def revoke_invite(db: Session, invite_id: int) -> None:
     inv = db.get(PortalInvite, invite_id)
     if inv is None:

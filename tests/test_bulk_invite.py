@@ -1,8 +1,9 @@
 """Inviting a whole roster in one action (portal onboarding).
 
 Doing this client-by-client is hundreds of dialogs, and the clicking is where
-the mistakes are. The batch has to be safe to re-run: everything it declines to
-do comes back as a reason, and nobody gets mailed twice for the same catalog.
+the mistakes are. Every contact on a client is invited, each judged on its own.
+The batch has to be safe to re-run: everything it declines to do comes back as
+a reason, and nobody with a live link or access is mailed twice.
 """
 
 import pytest
@@ -104,24 +105,123 @@ def test_invites_every_selected_client_with_an_email(client, session, publisher)
     assert all(i.delivery_status == "sent" for i in session.query(PortalInvite))
 
 
-def test_one_email_per_client_even_with_several_contacts(client, session, publisher):
-    """A manager and an attorney on one catalog is normal. Bulk must not mail
-    three people about one client — the primary is the one who gets it."""
-    w = make_writer(session, publisher, "Lupita Vega", "manager@x.com",
-                    role=ContactRole.MANAGER)
-    primary = Contact(email="lupita@x.com")
-    legal = Contact(email="legal@x.com")
-    session.add_all([primary, legal])
+def add_contact(session, writer, email, role, has_login=False):
+    user = None
+    if has_login:
+        user = User(email=email, username=email.split("@")[0], royalty_per_stream=0)
+        session.add(user)
+        session.flush()
+    c = Contact(email=email, user_id=user.id if user else None)
+    session.add(c)
     session.flush()
-    session.add_all([
-        WriterContact(writer_id=w.id, contact_id=primary.id, role=ContactRole.PRIMARY),
-        WriterContact(writer_id=w.id, contact_id=legal.id, role=ContactRole.LEGAL),
-    ])
+    session.add(WriterContact(writer_id=writer.id, contact_id=c.id, role=role,
+                              user_id=user.id if user else None))
+    session.commit()
+    return c
+
+
+def lupita_with_team(session, publisher):
+    """A client with a manager and an attorney on file, as on the real roster."""
+    w = make_writer(session, publisher, "Lupita Vega", "lupita@x.com")
+    add_contact(session, w, "manager@x.com", ContactRole.MANAGER)
+    add_contact(session, w, "legal@x.com", ContactRole.LEGAL)
+    return w
+
+
+def test_every_contact_on_a_client_gets_an_invite(client, session, publisher):
+    """Clients have managers, attorneys, more than one address. The publisher
+    asked (Dec 2026) for all of them to be invited, not just the primary."""
+    w = lupita_with_team(session, publisher)
+
+    body = bulk(client, [w.id]).json()
+    # primary first, then the rest
+    assert [q["email"] for q in body["queued"]] == [
+        "lupita@x.com", "manager@x.com", "legal@x.com"]
+    assert [q["role"] for q in body["queued"]] == ["primary", "manager", "legal"]
+    assert body["clients_invited"] == 1
+    assert body["skipped"] == []
+
+    invites = session.query(PortalInvite).filter(PortalInvite.writer_id == w.id).all()
+    assert {i.email for i in invites} == {"lupita@x.com", "manager@x.com", "legal@x.com"}
+    # each one keeps its own role, so only the primary can manage access later
+    assert {i.email: i.role for i in invites}["legal@x.com"] == ContactRole.LEGAL
+    assert all(i.delivery_status == "sent" for i in invites)
+
+
+def test_rerun_after_primary_only_send_reaches_just_the_others(client, session, publisher):
+    """The real situation: the first send went to primaries only. Running it
+    again must reach the managers and attorneys without re-mailing the primary
+    whose link is still live."""
+    w = lupita_with_team(session, publisher)
+    from app.services.portal import invites as invite_svc
+    invite_svc.create_invite(session, w.id, "lupita@x.com", ContactRole.PRIMARY,
+                             is_admin_invite=True)
+
+    body = bulk(client, [w.id]).json()
+    assert [q["email"] for q in body["queued"]] == ["manager@x.com", "legal@x.com"]
+    assert body["skipped"] == [{
+        "writer_id": w.id, "name": "Lupita Vega",
+        "reason": "invite already pending", "email": "lupita@x.com"}]
+    assert session.query(PortalInvite).count() == 3
+
+
+def test_a_claimed_portal_still_invites_the_rest_of_the_team(client, session, publisher):
+    """The primary already signed in. That is no reason to leave the attorney
+    out — but the primary must NOT get mail (for them it would be a set-a-new-
+    password link nobody asked for)."""
+    w = make_writer(session, publisher, "Canserbero", "can@x.com", has_login=True)
+    add_contact(session, w, "lawyer@x.com", ContactRole.LEGAL)
+
+    body = bulk(client, [w.id]).json()
+    assert [q["email"] for q in body["queued"]] == ["lawyer@x.com"]
+    assert [(s["email"], s["reason"]) for s in body["skipped"]] == [
+        ("can@x.com", "already has access")]
+
+
+def test_an_accepted_invite_counts_as_access(client, session, publisher):
+    w = make_writer(session, publisher, "Amenazzy", "a@x.com")
+    from datetime import datetime
+    from app.services.portal import invites as invite_svc
+    inv, _ = invite_svc.create_invite(session, w.id, "a@x.com", ContactRole.PRIMARY)
+    inv.accepted_at = datetime.now()
     session.commit()
 
     body = bulk(client, [w.id]).json()
-    assert [q["email"] for q in body["queued"]] == ["lupita@x.com"]
-    assert session.query(PortalInvite).count() == 1
+    assert body["queued"] == []
+    assert body["skipped"][0]["reason"] == "already has access"
+
+
+def test_an_expired_invite_is_sent_again(client, session, publisher):
+    """A lapsed link is dead; that contact needs a new one."""
+    from datetime import datetime, timedelta
+    w = make_writer(session, publisher, "Amenazzy", "a@x.com")
+    from app.services.portal import invites as invite_svc
+    inv, _ = invite_svc.create_invite(session, w.id, "a@x.com", ContactRole.PRIMARY)
+    inv.expires_at = datetime.now() - timedelta(days=1)
+    session.commit()
+
+    body = bulk(client, [w.id]).json()
+    assert [q["email"] for q in body["queued"]] == ["a@x.com"]
+
+
+def test_roster_counts_contacts_not_clients(session, publisher):
+    """The bulk bar promises a number of emails; it has to come from the same
+    per-address rule the send uses."""
+    from app.routers.writers_admin import _contact_invite_counts
+    from app.services.portal import invites as invite_svc
+
+    w = lupita_with_team(session, publisher)
+    add_contact(session, w, "old-mgr@x.com", ContactRole.MANAGER, has_login=True)
+    invite_svc.create_invite(session, w.id, "lupita@x.com", ContactRole.PRIMARY)
+
+    links = (
+        session.query(WriterContact, Contact)
+        .join(Contact, WriterContact.contact_id == Contact.id)
+        .filter(WriterContact.writer_id == w.id)
+        .all()
+    )
+    invites = session.query(PortalInvite).filter(PortalInvite.writer_id == w.id).all()
+    assert _contact_invite_counts(links, invites) == {"active": 1, "pending": 1, "none": 2}
 
 
 def test_falls_back_to_the_only_contact_when_none_is_primary(client, session, publisher):
@@ -148,7 +248,7 @@ def test_skips_are_the_work_list(client, session, publisher):
     assert reasons[no_email.id] == "no email on file"
     assert reasons[house.id] == "house account"
     assert reasons[gone.id] == "offboarded"
-    assert reasons[live.id] == "portal already active"
+    assert reasons[live.id] == "already has access"
     assert reasons[9999] == "not found"
     # only the one invitable client was actually mailed
     assert session.query(PortalInvite).count() == 1

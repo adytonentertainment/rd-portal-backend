@@ -156,3 +156,35 @@ def test_plain_text_part_is_the_message_not_the_stylesheet(sent):
     assert "font-family" not in plain
     assert "@media" not in plain
     assert not any(line.startswith(" ") for line in plain.splitlines())
+
+
+EN_NOTE = "Please be sure to use a computer / laptop (not your phone)"
+ES_NOTE = "Asegúrese de utilizar una computadora o un portátil (no su teléfono)"
+
+
+@pytest.mark.parametrize("lang,first,second", [("en", EN_NOTE, ES_NOTE), ("es", ES_NOTE, EN_NOTE)])
+def test_invite_says_use_a_computer_and_chrome_in_both_languages(sent, lang, first, second):
+    """Clients kept opening the portal on phones (publisher's request, Dec
+    2026). Both languages in every mail, the mail's own language first, so a
+    client whose language is on file wrong still reads it."""
+    mailer, box = sent
+    EMail.send_portal_invite_email(
+        mailer, "a@b.com", "B-Legit", "https://x/invite/tok",
+        expires_at=EXPIRY, invited_by="Regalias Digitales", language=lang,
+    )
+    html = box["html"]
+    assert first in html and second in html
+    assert html.index(first) < html.index(second)
+    assert "Google Chrome" in html
+
+
+@pytest.mark.parametrize("lang,first,second", [("en", EN_NOTE, ES_NOTE), ("es", ES_NOTE, EN_NOTE)])
+def test_statements_ready_mail_carries_the_same_note(sent, lang, first, second):
+    mailer, box = sent
+    EMail.send_statements_ready_email(
+        mailer, "a@b.com", ["B-Legit"], "PUB26H1", "https://x/statements",
+        sender="Regalias Digitales", language=lang,
+    )
+    html = box["html"]
+    assert first in html and second in html
+    assert html.index(first) < html.index(second)

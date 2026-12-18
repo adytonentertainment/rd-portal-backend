@@ -356,6 +356,33 @@ class EMail:
                "agosto", "septiembre", "octubre", "noviembre", "diciembre"],
     }
 
+    # The publisher asked (Dec 2026) for this on every portal email: clients
+    # kept trying to open the portal on a phone, and explaining it one client
+    # at a time was eating their day. Both languages on every mail, the mail's
+    # own language first, so a client whose language is on file wrong still
+    # reads it. Wording is the publisher's, verbatim.
+    _DEVICE_NOTE = {
+        "en": (
+            "Please be sure to use a computer / laptop (not your phone) when "
+            "accessing the client portal. We recommend using Google Chrome as "
+            "your browser."
+        ),
+        "es": (
+            "Asegúrese de utilizar una computadora o un portátil (no su "
+            "teléfono) al acceder al portal del cliente. Recomendamos usar "
+            "Google Chrome como navegador."
+        ),
+    }
+
+    @classmethod
+    def device_note_html(cls, lang: str) -> str:
+        first = "es" if lang == "es" else "en"
+        second = "en" if first == "es" else "es"
+        return (
+            f"<b>{cls._DEVICE_NOTE[first]}</b><br><br>"
+            f"<b>{cls._DEVICE_NOTE[second]}</b><br><br>"
+        )
+
     def send_portal_invite_email(
         self,
         recipient_email: str,
@@ -414,6 +441,7 @@ class EMail:
                 f"Use el botón de abajo para abrir su portal y elegir una "
                 f"contraseña. Su acceso queda vinculado a esta dirección, "
                 f"{email_html}.{expiry}<br><br>"
+                f"{self.device_note_html('es')}"
                 f"La forma en que se le paga no cambia: el portal es donde vive "
                 f"la documentación que respalda esos pagos.<br><br>"
                 f"Si no esperaba este mensaje, puede ignorarlo. Si lo esperaba "
@@ -436,6 +464,7 @@ class EMail:
                 f"Use the button below to open your portal and choose a "
                 f"password. Your access is tied to this address, "
                 f"{email_html}.{expiry}<br><br>"
+                f"{self.device_note_html('en')}"
                 f"How you get paid does not change — the portal is where the "
                 f"paperwork behind those payments lives.<br><br>"
                 f"If you were not expecting this email, you can ignore it. If "
@@ -533,6 +562,7 @@ class EMail:
                 f"Inicie sesión para ver cada estado de cuenta, lo que generó cada "
                 f"canción por fuente y por territorio, y para descargar los "
                 f"documentos originales.<br><br>"
+                f"{self.device_note_html('es')}"
                 f"Por seguridad, este correo no incluye montos: solo se muestran "
                 f"dentro de su portal.<br><br>"
                 f"Si algo no le parece correcto, responda a este correo."
@@ -546,6 +576,7 @@ class EMail:
                 f"Sign in to read each statement, see what each song earned by "
                 f"source and territory, and download the original documents."
                 f"<br><br>"
+                f"{self.device_note_html('en')}"
                 f"For your security, this email does not include amounts: they "
                 f"are only shown inside your portal.<br><br>"
                 f"If something here looks wrong, reply to this email."
